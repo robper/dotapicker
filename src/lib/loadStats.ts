@@ -1,8 +1,9 @@
 import type { HeroInfo, StatsFile } from '../types';
 import { baseLogits, type ScoringData } from './scoring';
+import { DEFAULT_DURATION_BUCKETS } from './summary';
 
 export interface LoadedStats {
-  meta: Pick<StatsFile, 'generatedAt' | 'patch' | 'from' | 'to' | 'matches' | 'minRankTier' | 'lanesSource'>;
+  meta: Pick<StatsFile, 'generatedAt' | 'patch' | 'from' | 'to' | 'matches' | 'minRankTier' | 'lanesSource' | 'durationBuckets' | 'draftModel'>;
   heroes: HeroInfo[];
   idToIdx: Map<number, number>;
   data: ScoringData;
@@ -23,7 +24,12 @@ export async function loadStats(): Promise<LoadedStats> {
     throw new MissingStatsError('stats.json is missing or invalid');
   }
 
-  const { heroes } = file;
+  // Older stats files lack the summary fields; fill in neutral defaults.
+  const heroes = file.heroes.map((h) => ({
+    ...h,
+    roleLevels: h.roleLevels ?? null,
+    durations: h.durations ?? { games: [], wins: [] },
+  }));
   const data: ScoringData = {
     n: heroes.length,
     heroGames: heroes.map((h) => h.games),
@@ -43,6 +49,8 @@ export async function loadStats(): Promise<LoadedStats> {
       matches: file.matches,
       minRankTier: file.minRankTier,
       lanesSource: file.lanesSource ?? null,
+      durationBuckets: file.durationBuckets ?? DEFAULT_DURATION_BUCKETS,
+      draftModel: file.draftModel ?? { scale: 1, heldOutMatches: 0, logLoss: 0.6931, baselineLogLoss: 0.6931 },
     },
     heroes,
     idToIdx: new Map(heroes.map((h, i) => [h.id, i])),

@@ -85,6 +85,21 @@ export function baseLogits(data: ScoringData): Float64Array {
   return beta;
 }
 
+/** Log-odds a and b gain (or lose) by playing on the same team, beyond their base strengths. */
+export function synergyDelta(data: ScoringData, beta: ArrayLike<number>, a: number, b: number): number {
+  const idx = a * data.n + b;
+  return pairDelta(data.withWins[idx], data.withGames[idx], sigmoid(beta[a] + beta[b]));
+}
+
+/**
+ * Log-odds hero a gains (or loses) when facing e, beyond their base strengths.
+ * Antisymmetric: counterDelta(a, e) === -counterDelta(e, a).
+ */
+export function counterDelta(data: ScoringData, beta: ArrayLike<number>, a: number, e: number): number {
+  const idx = a * data.n + e;
+  return pairDelta(data.vsWins[idx], data.vsGames[idx], sigmoid(beta[a] - beta[e]));
+}
+
 export function suggestPicks(data: ScoringData, draft: DraftInput, beta = baseLogits(data)): Suggestion[] {
   const { n } = data;
   const unavailable = new Set([...draft.allies, ...draft.enemies, ...draft.banned]);
@@ -100,8 +115,7 @@ export function suggestPicks(data: ScoringData, draft: DraftInput, beta = baseLo
       const idx = c * n + other;
       const games = side === 'ally' ? data.withGames[idx] : data.vsGames[idx];
       const wins = side === 'ally' ? data.withWins[idx] : data.vsWins[idx];
-      const expected = sigmoid(side === 'ally' ? base + beta[other] : base - beta[other]);
-      const delta = pairDelta(wins, games, expected);
+      const delta = side === 'ally' ? synergyDelta(data, beta, c, other) : counterDelta(data, beta, c, other);
       contributions.push({
         heroIdx: other,
         side,

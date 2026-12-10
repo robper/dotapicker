@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { HeroInfo } from '../types';
-import { decodeDraft, emptyDraft, encodeDraft, nextEmpty, setSlot, usedHeroes } from './draft';
+import { decodeDraft, decodeMe, emptyDraft, encodeDraft, nextEmpty, setSlot, usedHeroes } from './draft';
 
 const heroes = [1, 2, 5, 12, 97, 145].map((id) => ({ id, name: `H${id}` }) as HeroInfo);
 const idToIdx = new Map(heroes.map((h, i) => [h.id, i]));
@@ -31,6 +31,17 @@ describe('draft', () => {
     expect(usedHeroes(back)).toEqual(new Set([4, 3, 5]));
     expect(back.ally[0]).toBe(4);
     expect(back.enemy[0]).toBe(3);
+  });
+
+  it('keeps my hero in the hash only while it is on my team', () => {
+    let d = emptyDraft();
+    d = setSlot(d, { side: 'ally', index: 0 }, 4); // id 97
+    d = setSlot(d, { side: 'enemy', index: 0 }, 3); // id 12
+    const hash = encodeDraft(d, heroes, 4);
+    expect(hash).toBe('a=97&e=12&m=97');
+    expect(decodeMe(`#${hash}`, idToIdx, decodeDraft(`#${hash}`, idToIdx))).toBe(4);
+    expect(encodeDraft(d, heroes, 3)).toBe('a=97&e=12'); // an enemy can't be "me"
+    expect(decodeMe('#a=97&m=12', idToIdx, d)).toBeNull();
   });
 
   it('ignores unknown and duplicate heroes in the hash', () => {

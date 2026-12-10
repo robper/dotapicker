@@ -5,17 +5,22 @@
  * Divine or higher (>= 70, which includes Immortal), one day per explorer query,
  * and aggregates per-hero win rates plus same-team and opposing-team pair stats.
  *
- * Lane stats (safe / mid / off) per hero come from OpenDota's laneRoles scenarios.
- * No API keys are needed for any of it.
+ * Lane stats (safe / mid / off) per hero come from OpenDota's laneRoles scenarios,
+ * and role levels (carry, support, initiator, …) from Valve's official hero data feed.
+ * The most recent day is held out to calibrate the whole-draft win chance before it
+ * is added to the totals. No API keys are needed for any of it.
  *
  * Usage: npm run fetch-data [-- --days N] [-- --out path]
  */
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import type { Attr, HeroInfo, StatsFile } from '../src/types';
+import { baseLogits, sigmoid, type ScoringData } from '../src/lib/scoring';
+import { DEFAULT_DURATION_BUCKETS, draftScore } from '../src/lib/summary';
+import type { Attr, DraftModelInfo, HeroInfo, StatsFile } from '../src/types';
 
 const API = 'https://api.opendota.com/api';
 const CDN = 'https://cdn.cloudflare.steamstatic.com';
+const VALVE_HERODATA = 'https://www.dota2.com/datafeed/herodata?language=english';
 const MIN_RANK_TIER = 70;
 const DAY = 86_400;
 const MAX_DAYS = 30;
@@ -31,6 +36,10 @@ const RATE_LIMIT_WAIT_MS = 61_000;
 /** Refuse to write stats if more than this share of days couldn't be fetched. */
 const MAX_FAILED_DAY_SHARE = 0.1;
 const MIN_MATCHES = 5_000;
+/** Game-length bucket boundaries (seconds): <32, 32–45, 45+ minutes. */
+const DURATION_BUCKETS = DEFAULT_DURATION_BUCKETS;
+/** Skip calibration if the held-out day has fewer matches than this. */
+const MIN_CALIBRATION_MATCHES = 2_000;
 
 interface OdPatch {
   name: string;
@@ -49,6 +58,7 @@ interface OdMatchRow {
   radiant_win: boolean;
   radiant_team: number[];
   dire_team: number[];
+  duration: number;
 }
 interface OdExplorerResponse {
   rows?: OdMatchRow[];
@@ -88,11 +98,14 @@ async function getJson<T>(url: string, init: RequestInit = {}, attempts = 4): Pr
         const retryAfter = Number(res.headers.get('retry-after'));
         throw new RateLimitError(retryAfter > 0 ? retryAfter * 1000 : RATE_LIMIT_WAIT_MS);
       }
-      const body = (await res.json()) as T & {
-        err?: string | null;
-        error?: string;
-        errors?: { message: string }[];
-      };
+      const body = (await res.json()) as
+        | (T & {
+            err?: string | null;
+            error?: string;
+            errors?: { message: string }[];
+          })
+        | null;
+      if (body === null) throw new Error(`HTTP ${res.status}: empty response`);
       const apiError = body.err ?? body.error ?? body.errors?.map((e) => e.message).join('; ');
       if (!res.ok || apiError) {
         throw new Error(`HTTP ${res.status}: ${apiError ?? res.statusText}`);
@@ -112,7 +125,7 @@ async function getJson<T>(url: string, init: RequestInit = {}, attempts = 4): Pr
 }
 
 function explorerUrl(from: number, to: number) {
-  const sql = `SELECT match_id, radiant_win, radiant_team, dire_team FROM public_matches
+  const sql = `SELECT match_id, radiant_win, radiant_team, dire_team, duration FROM public_matches
     WHERE start_time >= ${from} AND start_time < ${to}
       AND avg_rank_tier >= ${MIN_RANK_TIER}
       AND lobby_type = 7 AND game_mode IN (2, 22)`;
@@ -143,6 +156,100 @@ async function fetchLanes(): Promise<Map<number, number[]>> {
   return byHero;
 }
 
+/** Valve role levels per hero id, fetched one hero at a time (there is no bulk endpoint). */
+async function fetchRoleLevels(ids: number[]): Promise<Map<number, number[]>> {
+  const out = new Map<number, number[]>();
+  await fetchRoleLevelsInto(out, ids);
+  const missing = ids.filter((id) => !out.has(id));
+  if (missing.length > 0) {
+    // Valve's feed occasionally returns an empty body; one more pass usually fixes it.
+    await sleep(5_000);
+    await fetchRoleLevelsInto(out, missing);
+  }
+  return out;
+}
+
+async function fetchRoleLevelsInto(out: Map<number, number[]>, ids: number[]) {
+  let next = 0;
+  const worker = async () => {
+    while (next < ids.length) {
+      const id = ids[next++];
+      try {
+        const body = await getJson<{ result?: { data?: { heroes?: { role_levels?: number[] }[] } } }>(
+          `${VALVE_HERODATA}&hero_id=${id}`,
+          {},
+          3,
+        );
+        const levels = body.result?.data?.heroes?.[0]?.role_levels;
+        if (Array.isArray(levels) && levels.length === 9) out.set(id, levels);
+      } catch {
+        // Counted as missing below.
+      }
+      await sleep(200);
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+}
+
+interface ParsedMatch {
+  rad: number[];
+  dire: number[];
+  radiantWin: boolean;
+  bucket: number;
+}
+
+const durationBucket = (seconds: number) => {
+  let b = 0;
+  while (b < DURATION_BUCKETS.length && seconds >= DURATION_BUCKETS[b]) b++;
+  return b;
+};
+
+/** Fits the draft-score multiplier on held-out matches by maximum likelihood (grid search). */
+function calibrateDraftModel(matches: ParsedMatch[], data: ScoringData): DraftModelInfo {
+  const beta = baseLogits(data);
+  const scores = matches.map((m) => draftScore(data, beta, m.rad, m.dire));
+  const ys = matches.map((m) => (m.radiantWin ? 1 : 0));
+  const logLoss = (scale: number) => {
+    let sum = 0;
+    for (let i = 0; i < scores.length; i++) {
+      const p = Math.min(1 - 1e-9, Math.max(1e-9, sigmoid(scale * scores[i])));
+      sum -= ys[i] ? Math.log(p) : Math.log(1 - p);
+    }
+    return sum / scores.length;
+  };
+  let scale = 1;
+  let best = Infinity;
+  for (let s = 0.3; s <= 1.5001; s += 0.01) {
+    const ll = logLoss(s);
+    if (ll < best) {
+      best = ll;
+      scale = Math.round(s * 100) / 100;
+    }
+  }
+
+  console.log(`\nDraft model calibration on ${matches.length.toLocaleString()} held-out matches:`);
+  console.log(`  log loss: coin flip 0.6931 | unscaled ${logLoss(1).toFixed(4)} | scale ${scale} → ${best.toFixed(4)}`);
+  const edges = [0, 0.4, 0.45, 0.5, 0.55, 0.6, 1.0001];
+  for (let b = 0; b < edges.length - 1; b++) {
+    let n = 0;
+    let predicted = 0;
+    let actual = 0;
+    scores.forEach((x, i) => {
+      const p = sigmoid(scale * x);
+      if (p >= edges[b] && p < edges[b + 1]) {
+        n++;
+        predicted += p;
+        actual += ys[i];
+      }
+    });
+    if (n > 0) {
+      const range = `${(edges[b] * 100).toFixed(0)}–${Math.min(100, edges[b + 1] * 100).toFixed(0)}%`;
+      console.log(`  predicted ${range.padEnd(8)} n=${String(n).padStart(6)}  avg predicted ${((predicted / n) * 100).toFixed(1)}%  actual ${((actual / n) * 100).toFixed(1)}%`);
+    }
+  }
+  return { scale, heldOutMatches: matches.length, logLoss: Number(best.toFixed(4)), baselineLogLoss: 0.6931 };
+}
+
 const fmtDate = (unix: number) => new Date(unix * 1000).toISOString().slice(0, 16).replace('T', ' ');
 
 async function main() {
@@ -162,6 +269,11 @@ async function main() {
   } catch (err) {
     console.warn(`Lane stats unavailable (${(err as Error).message}); the lane filter will be hidden.`);
   }
+  // Role levels are optional too: without them positions use lanes only and composition is hidden.
+  const roleLevels = await fetchRoleLevels(odHeroes.map((h) => h.id));
+  const missingRoles = odHeroes.filter((h) => !roleLevels.has(h.id)).map((h) => h.localized_name);
+  console.log(`Role levels: ${roleLevels.size}/${odHeroes.length} heroes${missingRoles.length ? ` (missing: ${missingRoles.slice(0, 10).join(', ')})` : ''}`);
+
   const patch = patches[patches.length - 1];
   const patchStart = Math.floor(Date.parse(patch.date) / 1000);
 
@@ -186,17 +298,24 @@ async function main() {
   const withWins = new Uint32Array(N * N);
   const vsGames = new Uint32Array(N * N);
   const vsWins = new Uint32Array(N * N);
+  const B = DURATION_BUCKETS.length + 1;
+  const durGames = new Uint32Array(N * B);
+  const durWins = new Uint32Array(N * B);
 
   const seen = new Set<number>();
   let matches = 0;
   let radiantWins = 0;
   let skipped = 0;
 
-  const addTeam = (team: number[], won: boolean) => {
+  const addTeam = (team: number[], won: boolean, bucket: number) => {
     for (let a = 0; a < 5; a++) {
       const i = team[a];
       heroGames[i]++;
-      if (won) heroWins[i]++;
+      durGames[i * B + bucket]++;
+      if (won) {
+        heroWins[i]++;
+        durWins[i * B + bucket]++;
+      }
       for (let b = a + 1; b < 5; b++) {
         const j = team[b];
         withGames[i * N + j]++;
@@ -209,7 +328,26 @@ async function main() {
     }
   };
 
-  /** Downloads and aggregates one day. Returns false if the day couldn't be fetched. */
+  const aggregate = ({ rad, dire, radiantWin: rw, bucket }: ParsedMatch) => {
+    addTeam(rad, rw, bucket);
+    addTeam(dire, !rw, bucket);
+    for (const i of rad) {
+      for (const j of dire) {
+        vsGames[i * N + j]++;
+        vsGames[j * N + i]++;
+        if (rw) vsWins[i * N + j]++;
+        else vsWins[j * N + i]++;
+      }
+    }
+    matches++;
+    if (rw) radiantWins++;
+  };
+
+  // The most recent day is held out (not aggregated yet) to calibrate the draft model.
+  const heldOut: ParsedMatch[] = [];
+  let holdOutStart = -1;
+
+  /** Downloads one day and aggregates it (or holds it out). Returns false if it couldn't be fetched. */
   const processDay = async (start: number): Promise<boolean> => {
     const end = Math.min(start + DAY, now);
     let rows: OdMatchRow[];
@@ -235,27 +373,19 @@ async function main() {
         continue;
       }
 
-      const rw = row.radiant_win;
-      addTeam(rad, rw);
-      addTeam(dire, !rw);
-      for (const i of rad) {
-        for (const j of dire) {
-          vsGames[i * N + j]++;
-          vsGames[j * N + i]++;
-          if (rw) vsWins[i * N + j]++;
-          else vsWins[j * N + i]++;
-        }
-      }
-      matches++;
-      if (rw) radiantWins++;
+      const match: ParsedMatch = { rad, dire, radiantWin: row.radiant_win, bucket: durationBucket(row.duration ?? 0) };
+      if (start === holdOutStart) heldOut.push(match);
+      else aggregate(match);
       kept++;
     }
-    console.log(`  ${fmtDate(start)}: ${rows.length} rows, ${kept} kept (total ${matches})`);
+    const note = start === holdOutStart ? ' (held out for calibration)' : '';
+    console.log(`  ${fmtDate(start)}: ${rows.length} rows, ${kept} kept (total ${matches})${note}`);
     return true;
   };
 
   const days: number[] = [];
   for (let start = from; start < now; start += DAY) days.push(start);
+  if (days.length >= 2) holdOutStart = days[days.length - 1];
 
   let failed: number[] = [];
   for (const start of days) {
@@ -276,9 +406,27 @@ async function main() {
     throw new Error(`${failed.length} of ${days.length} days could not be fetched; not writing stats`);
   }
 
+  // Calibrate on the held-out day using every other day, then add it to the totals.
+  let draftModel: DraftModelInfo = { scale: 1, heldOutMatches: 0, logLoss: 0.6931, baselineLogLoss: 0.6931 };
+  if (heldOut.length >= MIN_CALIBRATION_MATCHES) {
+    draftModel = calibrateDraftModel(heldOut, { n: N, heroGames, heroWins, withGames, withWins, vsGames, vsWins });
+  } else {
+    console.warn(`Only ${heldOut.length} held-out matches: skipping draft calibration (scale 1).`);
+  }
+  heldOut.forEach(aggregate);
+
   // Sanity checks: fail loudly rather than publish broken data.
   const sumHeroGames = heroGames.reduce((s, g) => s + g, 0);
   if (sumHeroGames !== matches * 10) throw new Error(`hero games ${sumHeroGames} != 10 × ${matches}`);
+  for (let i = 0; i < N; i++) {
+    let g = 0;
+    let w = 0;
+    for (let b = 0; b < B; b++) {
+      g += durGames[i * B + b];
+      w += durWins[i * B + b];
+    }
+    if (g !== heroGames[i] || w !== heroWins[i]) throw new Error(`duration buckets don't add up for hero ${odHeroes[i].id}`);
+  }
   for (let i = 0; i < N; i++) {
     for (let j = i + 1; j < N; j++) {
       if (withGames[i * N + j] !== withGames[j * N + i]) throw new Error('with-matrix not symmetric');
@@ -297,6 +445,11 @@ async function main() {
     icon: CDN + h.icon.replace(/\?$/, ''),
     attr: h.primary_attr,
     lanes: lanes ? (lanes.get(h.id) ?? [0, 0, 0]) : null,
+    roleLevels: roleLevels.get(h.id) ?? null,
+    durations: {
+      games: Array.from(durGames.subarray(i * B, i * B + B)),
+      wins: Array.from(durWins.subarray(i * B, i * B + B)),
+    },
     games: heroGames[i],
     wins: heroWins[i],
   }));
@@ -309,6 +462,8 @@ async function main() {
     matches,
     minRankTier: MIN_RANK_TIER,
     lanesSource: lanes ? 'OpenDota parsed matches (all ranks)' : null,
+    durationBuckets: DURATION_BUCKETS,
+    draftModel,
     heroes,
     with: { games: Array.from(withGames), wins: Array.from(withWins) },
     vs: { games: Array.from(vsGames), wins: Array.from(vsWins) },

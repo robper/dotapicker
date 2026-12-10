@@ -49,15 +49,24 @@ export function setSlot(draft: Draft, ref: SlotRef, hero: number | null): Draft 
 
 const HASH_KEYS: Record<Side, string> = { ally: 'a', enemy: 'e', ban: 'b' };
 
-/** Draft → "a=1,2&e=3&b=4" using hero ids, for shareable/reload-safe URLs. */
-export function encodeDraft(draft: Draft, heroes: HeroInfo[]): string {
-  return (Object.keys(HASH_KEYS) as Side[])
-    .map((side) => {
-      const ids = filled(draft[side]).map((i) => heroes[i].id);
-      return ids.length ? `${HASH_KEYS[side]}=${ids.join(',')}` : '';
-    })
-    .filter(Boolean)
-    .join('&');
+/**
+ * Draft → "a=1,2&e=3&b=4&m=1" using hero ids, for shareable/reload-safe URLs.
+ * `me` is the hero index of the user's own hero (kept only if it's on their team).
+ */
+export function encodeDraft(draft: Draft, heroes: HeroInfo[], me: number | null = null): string {
+  const parts = (Object.keys(HASH_KEYS) as Side[]).map((side) => {
+    const ids = filled(draft[side]).map((i) => heroes[i].id);
+    return ids.length ? `${HASH_KEYS[side]}=${ids.join(',')}` : '';
+  });
+  if (me !== null && draft.ally.includes(me)) parts.push(`m=${heroes[me].id}`);
+  return parts.filter(Boolean).join('&');
+}
+
+/** The user's own hero from the hash, or null if missing or not on their team. */
+export function decodeMe(hash: string, idToIdx: Map<number, number>, draft: Draft): number | null {
+  const id = Number(new URLSearchParams(hash.replace(/^#/, '')).get('m'));
+  const idx = idToIdx.get(id);
+  return idx !== undefined && draft.ally.includes(idx) ? idx : null;
 }
 
 export function decodeDraft(hash: string, idToIdx: Map<number, number>): Draft {

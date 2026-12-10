@@ -19,7 +19,19 @@ Other scripts: `npm test` (unit tests), `npm run build` / `npm run preview` (sta
 - Suggestions update live. Click a row to see how much each ally and enemy pairing adds or takes away. Click **Pick** to add that hero to the team you're suggesting for.
 - **Suggest for: Enemy** swaps the two sides so you can see what the enemy is likely to want.
 - **Win %** shows the estimated win rate for the pick. **Draft edge** shows how much this draft moves it compared with the hero's normal win rate.
-- The draft is saved in the URL (`#a=…&e=…&b=…`), so reloading keeps it and you can share the link.
+- The draft is saved in the URL (`#a=…&e=…&b=…&m=…`), so reloading keeps it and you can share the link.
+
+## Draft summary
+
+Once both teams have five heroes, the **Summary** tab opens (or tap **Draft summary**). Tap ☆ on your own hero in the draft to get the personal section. The summary has:
+
+- **Win chance** for the whole draft, plus how it changes if the game ends early (< 32 min), mid (32–45) or late (45+).
+- **Game plan**: whether to play early or scale, your best hero pair, the enemy hero your team struggles with most, the easiest target, lane verdicts and composition gaps.
+- **Your hero**: your lane opponents, which ally to play around, good and bad matchups, and your hero's win rate by game length.
+- **Positions** for both teams, suggested from lane stats and Valve's role ratings. Change any with its dropdown; the lanes update.
+- **Lanes**: safe lane vs their off lane, mid vs mid, off lane vs their safe lane. These are whole-game matchup effects, not laning results.
+- **Composition**: summed initiation, disable, burst, durability, mobility and pushing ratings for each team.
+- **Coaching from AI**: copy or share a ready-made prompt with the draft and all these numbers to Claude or ChatGPT for item builds, ability use and positioning. Nothing is sent anywhere by the app itself.
 
 ## Data
 
@@ -29,6 +41,12 @@ Other scripts: `npm test` (unit tests), `npm run build` / `npm run preview` (sta
 - `avg_rank_tier >= 70`, which is Divine 1 and above, including Immortal
 
 By default it uses everything since the current patch was released, capped at 30 days. If the patch is less than 3 days old it uses the last 7 days instead. Use `npm run fetch-data -- --days N` to choose a different window. No API key is needed. Each explorer query costs 10 of OpenDota's 60 requests per minute and 3,000 per day. The script therefore waits 11 s between queries: a 16-day window takes about 4 minutes and a 30-day window about 7, using at most ~300 of the daily requests. On a rate limit it waits a minute and retries, and failed days get a second attempt at the end. If more than 10% of days still fail, it stops without overwriting the existing stats.
+
+### Game length, role ratings and the draft model
+
+- Each match's duration puts it in a game-length bucket (< 32, 32–45, 45+ minutes), giving every hero a Divine+ win rate per bucket.
+- Role ratings (carry, support, initiator, disabler, …, 0–3 each) come from Valve's official hero data feed, one request per hero. If it fails, positions use lane stats only and the composition section is hidden.
+- The whole-draft win chance adds both teams' hero strengths, synergies within each team and all 25 cross-team matchups. Summing that many effects overstates certainty, so every refresh holds the most recent day out, scores those matches with the other days' data, and fits one scaling factor that makes the predictions match the real results. The log shows the fit and a reliability table. The held-out day is then added to the totals.
 
 ### Lanes
 
